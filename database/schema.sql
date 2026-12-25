@@ -3,14 +3,14 @@ CREATE DATABASE IF NOT EXISTS healthcare_mobile
 USE healthcare_mobile;
 
 CREATE TABLE roles (
-  id_role TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  id_role INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   nama_role VARCHAR(30) NOT NULL,
   CONSTRAINT uq_roles_nama UNIQUE (nama_role)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE users (
   id_user BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  id_role TINYINT UNSIGNED NOT NULL,
+  id_role INT UNSIGNED NOT NULL,
   nama VARCHAR(120) NOT NULL,
   email VARCHAR(190) NOT NULL,
   password_hash VARCHAR(255) NOT NULL,
@@ -107,9 +107,9 @@ CREATE TABLE appointments (
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   CONSTRAINT uq_appointments_active_slot UNIQUE (active_slot_key),
   CONSTRAINT fk_appointments_patient FOREIGN KEY (id_patient) REFERENCES patients(id_patient)
-    ON UPDATE CASCADE ON DELETE RESTRICT,
+    ON UPDATE RESTRICT ON DELETE RESTRICT,
   CONSTRAINT fk_appointments_doctor FOREIGN KEY (id_doctor) REFERENCES doctors(id_doctor)
-    ON UPDATE CASCADE ON DELETE RESTRICT,
+    ON UPDATE RESTRICT ON DELETE RESTRICT,
   CONSTRAINT chk_appointment_time CHECK (jam_mulai < jam_selesai),
   INDEX idx_appointments_patient_date (id_patient, tanggal),
   INDEX idx_appointments_doctor_date (id_doctor, tanggal),

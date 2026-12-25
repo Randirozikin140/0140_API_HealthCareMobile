@@ -9,12 +9,18 @@ async function seed() {
   try {
     await conn.beginTransaction();
 
-    // Roles
-    await conn.execute(
-      `INSERT INTO roles (nama_role) VALUES ('Pasien'), ('Dokter'), ('Admin')
-       ON DUPLICATE KEY UPDATE nama_role = VALUES(nama_role)`
-    );
-    const [roleRows] = await conn.execute('SELECT id_role, nama_role FROM roles');
+    // Roles (cek dulu agar tidak memicu alokasi AUTO_INCREMENT batch 30001 di TiDB)
+    let [roleRows] = await conn.execute('SELECT id_role, nama_role FROM roles');
+    const existingRoles = new Set(roleRows.map((r) => r.nama_role));
+    for (const [idx, roleName] of ['Pasien', 'Dokter', 'Admin'].entries()) {
+      if (!existingRoles.has(roleName)) {
+        await conn.execute(
+          'INSERT INTO roles (id_role, nama_role) VALUES (?, ?)',
+          [idx + 1, roleName]
+        );
+      }
+    }
+    [roleRows] = await conn.execute('SELECT id_role, nama_role FROM roles');
     const roleMap = Object.fromEntries(roleRows.map((r) => [r.nama_role, r.id_role]));
 
     // Polyclinics
