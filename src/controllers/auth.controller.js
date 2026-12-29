@@ -1,156 +1,208 @@
-import argon2 from 'argon2';
+import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
-import pool from '../config/db.js';
+import { Op } from 'sequelize';
+import { sequelize, Role, User, Patient, Doctor, RefreshToken } from '../models/index.js';
 import { createAccessToken, createRefreshToken, hashToken } from '../utils/tokens.js';
 
-function mapUserDto(u) {
+const BCRYPT_ROUNDS = Number(process.env.BCRYPT_ROUNDS || 10);
+
+export function mapUserDto(u) {
   return {
-    id: u.id_user,
+    id: Number(u.id_user),
     nama: u.nama,
     email: u.email,
     nomorTelepon: u.nomor_telepon || null,
-    role: u.nama_role,
-    idPatient: u.id_patient || null,
-    idDoctor: u.id_doctor || null,
-    tanggalLahir: u.tanggal_lahir || null,
-    alamat: u.alamat || null,
-    golonganDarah: u.golongan_darah || null,
+    role: u.role?.nama_role || null,
+    statusAkun: u.status_akun,
+    idPatient: u.patient ? Number(u.patient.id_patient) : null,
+    idDoctor: u.doctor ? Number(u.doctor.id_doctor) : null,
+    tanggalLahir: u.patient?.tanggal_lahir || null,
+    alamat: u.patient?.alamat || null,
+    golonganDarah: u.patient?.golongan_darah || null,
   };
 }
 
-async function fetchUserById(conn, idUser) {
-  const [rows] = await conn.execute(
-    `SELECT u.id_user, u.nama, u.email, u.nomor_telepon, u.status_akun, r.nama_role,
-            p.id_patient, p.tanggal_lahir, p.alamat, p.golongan_darah,
-            d.id_doctor
-     FROM users u
-     JOIN roles r ON r.id_role = u.id_role
-     LEFT JOIN patients p ON p.id_user = u.id_user
-     LEFT JOIN doctors d ON d.id_user = u.id_user
-     WHERE u.id_user = ? LIMIT 1`,
-    [idUser]
-  );
-  return rows[0] || null;
+export async function findFullUserById(idUser, transaction) {
+  return User.findByPk(idUser, {
+    include: [
+      { model: Role, as: 'role', attributes: ['id_role', 'nama_role'] },
+      { model: Patient, as: 'patient' },
+      { model: Doctor, as: 'doctor', attributes: ['id_doctor'] },
+    ],
+    transaction,
+  });
 }
 
 export async function register(req, res, next) {
   const { nama, email, password } = req.body;
   const nomorTelepon = req.body.nomorTelepon ?? req.body.nomor_telepon ?? null;
-  const normalizedEmail = email.toLowerCase();
-  const conn = await pool.getConnection();
+  const normalizedEmail = String(email).trim().toLowerCase();
+
   try {
-    const [exists] = await conn.execute('SELECT id_user FROM users WHERE email = ?', [normalizedEmail]);
-    if (exists.length) {
+    const exists = await User.findOne({ where: { email: normalizedEmail }, attributes: ['id_user'] });
+    if (exists) {
       return res.status(409).json({ success: false, message: 'Email sudah digunakan.' });
     }
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
-    await conn.beginTransaction();
-    const [result] = await conn.execute(
-      `INSERT INTO users (id_role, nama, email, password_hash, nomor_telepon)
-       SELECT id_role, ?, ?, ?, ? FROM roles WHERE nama_role = 'Pasien'`,
-      [nama.trim(), normalizedEmail, hash, nomorTelepon ? String(nomorTelepon).trim() : null]
-    );
-    await conn.execute('INSERT INTO patients (id_user) VALUES (?)', [result.insertId]);
-    const user = await fetchUserById(conn, result.insertId);
-    const accessToken = createAccessToken(user);
-    const refreshToken = createRefreshToken(user);
-    const decoded = jwt.decode(refreshToken);
-    await conn.execute(
-      'INSERT INTO refresh_tokens (id_user, token_hash, expires_at) VALUES (?, ?, FROM_UNIXTIME(?))',
-      [user.id_user, hashToken(refreshToken), decoded.exp]
-    );
-    await conn.commit();
+
+    const pasienRole = await Role.findOne({ where: { nama_role: 'Pasien' } });
+    if (!pasienRole) {
+      return res.status(500).json({ success: false, message: 'Role Pasien belum tersedia di database.' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+
+    const payload = await sequelize.transaction(async (t) => {
+      const createdUser = await User.create(
+        {
+          id_role: pasienRole.id_role,
+          nama: nama.trim(),
+          email: normalizedEmail,
+          password_hash: passwordHash,
+          nomor_telepon: nomorTelepon ? String(nomorTelepon).trim() : null,
+          status_akun: 'Aktif',
+        },
+        { transaction: t }
+      );
+      await Patient.create({ id_user: createdUser.id_user }, { transaction: t });
+
+      const user = await findFullUserById(createdUser.id_user, t);
+      const accessToken = createAccessToken(user);
+      const refreshToken = createRefreshToken(user);
+      const decoded = jwt.decode(refreshToken);
+
+      await RefreshToken.create(
+        {
+          id_user: user.id_user,
+          token_hash: hashToken(refreshToken),
+          expires_at: new Date(decoded.exp * 1000),
+        },
+        { transaction: t }
+      );
+      return { accessToken, refreshToken, user: mapUserDto(user) };
+    });
+
     res.status(201).json({
       success: true,
       message: 'Registrasi pasien berhasil.',
-      data: { accessToken, refreshToken, user: mapUserDto(user) },
+      data: payload,
     });
   } catch (e) {
-    await conn.rollback();
     next(e);
-  } finally {
-    conn.release();
   }
 }
 
 export async function login(req, res, next) {
   try {
     const { email, password } = req.body;
-    const [rows] = await pool.execute(
-      `SELECT u.id_user, u.nama, u.email, u.nomor_telepon, u.password_hash, u.status_akun, r.nama_role,
-              p.id_patient, p.tanggal_lahir, p.alamat, p.golongan_darah,
-              d.id_doctor
-       FROM users u
-       JOIN roles r ON r.id_role = u.id_role
-       LEFT JOIN patients p ON p.id_user = u.id_user
-       LEFT JOIN doctors d ON d.id_user = u.id_user
-       WHERE u.email = ? LIMIT 1`,
-      [email.toLowerCase()]
-    );
-    const user = rows[0];
-    if (!user || user.status_akun !== 'Aktif' || !(await argon2.verify(user.password_hash, password))) {
+    const normalizedEmail = String(email).trim().toLowerCase();
+
+    const user = await User.findOne({
+      where: { email: normalizedEmail },
+      include: [
+        { model: Role, as: 'role', attributes: ['id_role', 'nama_role'] },
+        { model: Patient, as: 'patient' },
+        { model: Doctor, as: 'doctor', attributes: ['id_doctor'] },
+      ],
+    });
+
+    if (!user || user.status_akun !== 'Aktif') {
       return res.status(401).json({ success: false, message: 'Email atau password tidak sesuai.' });
     }
+
+    const match = await bcrypt.compare(password, user.password_hash);
+    if (!match) {
+      return res.status(401).json({ success: false, message: 'Email atau password tidak sesuai.' });
+    }
+
     const accessToken = createAccessToken(user);
     const refreshToken = createRefreshToken(user);
     const decoded = jwt.decode(refreshToken);
-    await pool.execute(
-      'INSERT INTO refresh_tokens (id_user, token_hash, expires_at) VALUES (?, ?, FROM_UNIXTIME(?))',
-      [user.id_user, hashToken(refreshToken), decoded.exp]
-    );
+
+    await RefreshToken.create({
+      id_user: user.id_user,
+      token_hash: hashToken(refreshToken),
+      expires_at: new Date(decoded.exp * 1000),
+    });
+
     res.json({
       success: true,
       message: 'Login berhasil.',
       data: { accessToken, refreshToken, user: mapUserDto(user) },
     });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function refresh(req, res, next) {
   try {
     const { refreshToken } = req.body;
-    if (!refreshToken) return res.status(400).json({ success: false, message: 'Refresh token wajib diisi.' });
-    const payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET, { issuer: 'healthcare-mobile' });
-    if (payload.type !== 'refresh') return res.status(401).json({ success: false, message: 'Refresh token tidak valid.' });
+    if (!refreshToken) {
+      return res.status(400).json({ success: false, message: 'Refresh token wajib diisi.' });
+    }
+
+    const payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET, {
+      issuer: 'healthcare-mobile',
+    });
+    if (payload.type !== 'refresh') {
+      return res.status(401).json({ success: false, message: 'Refresh token tidak valid.' });
+    }
+
     const tokenHash = hashToken(refreshToken);
-    const [rows] = await pool.execute(
-      `SELECT rt.id_refresh, u.id_user, u.nama, u.email, u.nomor_telepon, u.status_akun, r.nama_role,
-              p.id_patient, p.tanggal_lahir, p.alamat, p.golongan_darah, d.id_doctor
-       FROM refresh_tokens rt
-       JOIN users u ON u.id_user = rt.id_user
-       JOIN roles r ON r.id_role = u.id_role
-       LEFT JOIN patients p ON p.id_user = u.id_user
-       LEFT JOIN doctors d ON d.id_user = u.id_user
-       WHERE rt.token_hash = ? AND rt.revoked_at IS NULL AND rt.expires_at > UTC_TIMESTAMP()`,
-      [tokenHash]
-    );
-    const user = rows[0];
-    if (!user || user.status_akun !== 'Aktif') return res.status(401).json({ success: false, message: 'Sesi tidak aktif.' });
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      await conn.execute('UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP() WHERE id_refresh = ?', [user.id_refresh]);
+    const tokenRow = await RefreshToken.findOne({
+      where: {
+        token_hash: tokenHash,
+        revoked_at: { [Op.is]: null },
+        expires_at: { [Op.gt]: new Date() },
+      },
+      include: [
+        {
+          model: User,
+          as: 'user',
+          include: [
+            { model: Role, as: 'role', attributes: ['id_role', 'nama_role'] },
+            { model: Patient, as: 'patient' },
+            { model: Doctor, as: 'doctor', attributes: ['id_doctor'] },
+          ],
+        },
+      ],
+    });
+
+    if (!tokenRow || !tokenRow.user || tokenRow.user.status_akun !== 'Aktif') {
+      return res.status(401).json({ success: false, message: 'Sesi tidak aktif.' });
+    }
+
+    const user = tokenRow.user;
+    const rotated = await sequelize.transaction(async (t) => {
+      await tokenRow.update({ revoked_at: new Date() }, { transaction: t });
       const newRefresh = createRefreshToken(user);
       const decoded = jwt.decode(newRefresh);
-      await conn.execute(
-        'INSERT INTO refresh_tokens (id_user, token_hash, expires_at) VALUES (?, ?, FROM_UNIXTIME(?))',
-        [user.id_user, hashToken(newRefresh), decoded.exp]
+      await RefreshToken.create(
+        {
+          id_user: user.id_user,
+          token_hash: hashToken(newRefresh),
+          expires_at: new Date(decoded.exp * 1000),
+        },
+        { transaction: t }
       );
-      await conn.commit();
-      res.json({
-        success: true,
-        message: 'Token diperbarui.',
-        data: { accessToken: createAccessToken(user), refreshToken: newRefresh, user: mapUserDto(user) },
-      });
-    } catch (e) {
-      await conn.rollback();
-      throw e;
-    } finally {
-      conn.release();
-    }
+      return {
+        accessToken: createAccessToken(user),
+        refreshToken: newRefresh,
+        user: mapUserDto(user),
+      };
+    });
+
+    res.json({
+      success: true,
+      message: 'Token diperbarui.',
+      data: rotated,
+    });
   } catch (e) {
     if (e.name === 'JsonWebTokenError' || e.name === 'TokenExpiredError') {
-      return res.status(401).json({ success: false, message: 'Refresh token tidak valid atau kedaluwarsa.' });
+      return res.status(401).json({
+        success: false,
+        message: 'Refresh token tidak valid atau kedaluwarsa.',
+      });
     }
     next(e);
   }
@@ -160,11 +212,19 @@ export async function logout(req, res, next) {
   try {
     const { refreshToken } = req.body;
     if (refreshToken) {
-      await pool.execute(
-        'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP() WHERE token_hash = ? AND id_user = ? AND revoked_at IS NULL',
-        [hashToken(refreshToken), req.user.id_user]
+      await RefreshToken.update(
+        { revoked_at: new Date() },
+        {
+          where: {
+            token_hash: hashToken(refreshToken),
+            id_user: req.user.id_user,
+            revoked_at: { [Op.is]: null },
+          },
+        }
       );
     }
     res.json({ success: true, message: 'Logout berhasil.', data: null });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }
