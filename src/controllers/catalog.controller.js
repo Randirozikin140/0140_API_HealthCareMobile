@@ -1,4 +1,12 @@
-import pool from '../config/db.js';
+import { Op } from 'sequelize';
+import {
+  Polyclinic,
+  Specialization,
+  Doctor,
+  DoctorSchedule,
+  Appointment,
+  User,
+} from '../models/index.js';
 
 const dayOfWeek = (date) => {
   const d = new Date(`${date}T00:00:00Z`).getUTCDay();
@@ -6,7 +14,7 @@ const dayOfWeek = (date) => {
 };
 
 const toMinutes = (hhmmss) => {
-  const [h, m] = hhmmss.split(':').map(Number);
+  const [h, m] = String(hhmmss).split(':').map(Number);
   return h * 60 + m;
 };
 
@@ -18,71 +26,134 @@ const fromMinutes = (mins) => {
 
 export async function listPolyclinics(req, res, next) {
   try {
-    const [rows] = await pool.execute(
-      `SELECT id_polyclinic AS idPolyclinic, nama, deskripsi
-       FROM polyclinics
-       WHERE status_aktif = 1
-       ORDER BY nama ASC`
-    );
-    res.json({ success: true, message: 'Daftar poliklinik dimuat.', data: rows });
-  } catch (e) { next(e); }
+    const where = { status_aktif: true };
+    if (req.query.q && String(req.query.q).trim()) {
+      const q = `%${String(req.query.q).trim()}%`;
+      where[Op.or] = [{ nama: { [Op.iLike]: q } }, { deskripsi: { [Op.iLike]: q } }];
+    }
+
+    const rows = await Polyclinic.findAll({
+      where,
+      order: [['nama', 'ASC']],
+    });
+    res.json({
+      success: true,
+      message: 'Daftar poliklinik dimuat.',
+      data: rows.map((p) => ({
+        idPolyclinic: Number(p.id_polyclinic),
+        nama: p.nama,
+        deskripsi: p.deskripsi,
+      })),
+    });
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function listSpecializations(req, res, next) {
   try {
-    const [rows] = await pool.execute(
-      `SELECT id_specialization AS idSpecialization, nama, deskripsi
-       FROM specializations
-       ORDER BY nama ASC`
-    );
-    res.json({ success: true, message: 'Daftar spesialisasi dimuat.', data: rows });
-  } catch (e) { next(e); }
+    const where = { status_aktif: true };
+    if (req.query.q && String(req.query.q).trim()) {
+      const q = `%${String(req.query.q).trim()}%`;
+      where[Op.or] = [{ nama: { [Op.iLike]: q } }, { deskripsi: { [Op.iLike]: q } }];
+    }
+
+    const rows = await Specialization.findAll({
+      where,
+      order: [['nama', 'ASC']],
+    });
+    res.json({
+      success: true,
+      message: 'Daftar spesialisasi dimuat.',
+      data: rows.map((s) => ({
+        idSpecialization: Number(s.id_specialization),
+        nama: s.nama,
+        deskripsi: s.deskripsi,
+      })),
+    });
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function listDoctors(req, res, next) {
   try {
     const { idPolyclinic, idSpecialization, q } = req.query;
-    const where = ['d.status_aktif = 1', 'p.status_aktif = 1', "u.status_akun = 'Aktif'"];
-    const params = [];
+    const doctorWhere = { status_aktif: true };
+    if (idPolyclinic) doctorWhere.id_polyclinic = Number(idPolyclinic);
+    if (idSpecialization) doctorWhere.id_specialization = Number(idSpecialization);
 
-    if (idPolyclinic) {
-      where.push('d.id_polyclinic = ?');
-      params.push(Number(idPolyclinic));
-    }
-    if (idSpecialization) {
-      where.push('d.id_specialization = ?');
-      params.push(Number(idSpecialization));
-    }
-    if (q && String(q).trim().length > 0) {
+    if (q && String(q).trim()) {
       const like = `%${String(q).trim()}%`;
-      where.push('(u.nama LIKE ? OR p.nama LIKE ? OR s.nama LIKE ?)');
-      params.push(like, like, like);
+      doctorWhere[Op.or] = [
+        { '$user.nama$': { [Op.iLike]: like } },
+        { '$polyclinic.nama$': { [Op.iLike]: like } },
+        { '$specialization.nama$': { [Op.iLike]: like } },
+      ];
     }
 
-    const [rows] = await pool.execute(
-      `SELECT d.id_doctor, u.nama, d.nomor_lisensi, d.bio, d.pengalaman_tahun,
-              p.id_polyclinic, p.nama AS nama_poli,
-              s.id_specialization, s.nama AS nama_spec
-       FROM doctors d
-       JOIN users u ON u.id_user = d.id_user
-       JOIN polyclinics p ON p.id_polyclinic = d.id_polyclinic
-       JOIN specializations s ON s.id_specialization = d.id_specialization
-       WHERE ${where.join(' AND ')}
-       ORDER BY u.nama ASC`,
-      params
-    );
+    const rows = await Doctor.findAll({
+      where: doctorWhere,
+      include: [
+        { model: User, as: 'user', attributes: ['id_user', 'nama', 'status_akun'], where: { status_akun: 'Aktif' } },
+        { model: Polyclinic, as: 'polyclinic', attributes: ['id_polyclinic', 'nama', 'status_aktif'], where: { status_aktif: true } },
+        { model: Specialization, as: 'specialization', attributes: ['id_specialization', 'nama'] },
+      ],
+      order: [[{ model: User, as: 'user' }, 'nama', 'ASC']],
+    });
 
     const data = rows.map((r) => ({
-      idDoctor: r.id_doctor,
-      nama: r.nama,
+      idDoctor: Number(r.id_doctor),
+      nama: r.user.nama,
       nomorLisensi: r.nomor_lisensi,
       bio: r.bio,
-      pengalamanTahun: r.pengalaman_tahun,
-      poliklinik: { idPolyclinic: r.id_polyclinic, nama: r.nama_poli },
-      spesialisasi: { idSpecialization: r.id_specialization, nama: r.nama_spec },
+      pengalamanTahun: Number(r.pengalaman_tahun),
+      poliklinik: { idPolyclinic: Number(r.polyclinic.id_polyclinic), nama: r.polyclinic.nama },
+      spesialisasi: { idSpecialization: Number(r.specialization.id_specialization), nama: r.specialization.nama },
     }));
+
     res.json({ success: true, message: 'Daftar dokter dimuat.', data });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
+}
+
+export async function getDoctorDetail(req, res, next) {
+  try {
+    const idDoctor = Number(req.params.id);
+    const r = await Doctor.findOne({
+      where: { id_doctor: idDoctor, status_aktif: true },
+      include: [
+        { model: User, as: 'user', attributes: ['nama', 'status_akun'], where: { status_akun: 'Aktif' } },
+        { model: Polyclinic, as: 'polyclinic', attributes: ['id_polyclinic', 'nama'] },
+        { model: Specialization, as: 'specialization', attributes: ['id_specialization', 'nama'] },
+        { model: DoctorSchedule, as: 'schedules', where: { status_aktif: true }, required: false },
+      ],
+    });
+    if (!r) return res.status(404).json({ success: false, message: 'Dokter tidak ditemukan.' });
+    res.json({
+      success: true,
+      message: 'Detail dokter dimuat.',
+      data: {
+        idDoctor: Number(r.id_doctor),
+        nama: r.user.nama,
+        nomorLisensi: r.nomor_lisensi,
+        bio: r.bio,
+        pengalamanTahun: Number(r.pengalaman_tahun),
+        poliklinik: { idPolyclinic: Number(r.polyclinic.id_polyclinic), nama: r.polyclinic.nama },
+        spesialisasi: { idSpecialization: Number(r.specialization.id_specialization), nama: r.specialization.nama },
+        jadwal: (r.schedules || []).map((s) => ({
+          idSchedule: Number(s.id_schedule),
+          hari: Number(s.hari),
+          jamMulai: String(s.jam_mulai).slice(0, 5),
+          jamSelesai: String(s.jam_selesai).slice(0, 5),
+          durasiSlotMenit: Number(s.durasi_slot_menit),
+        })),
+      },
+    });
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function getDoctorAvailability(req, res, next) {
@@ -91,27 +162,26 @@ export async function getDoctorAvailability(req, res, next) {
     const { tanggal } = req.query;
     const hari = dayOfWeek(tanggal);
 
-    const [schedules] = await pool.execute(
-      `SELECT ds.jam_mulai, ds.jam_selesai, ds.durasi_slot_menit
-       FROM doctor_schedules ds
-       JOIN doctors d ON d.id_doctor = ds.id_doctor
-       WHERE ds.id_doctor = ? AND ds.hari = ? AND ds.status_aktif = 1 AND d.status_aktif = 1
-       ORDER BY ds.jam_mulai ASC`,
-      [idDoctor, hari]
-    );
+    const schedules = await DoctorSchedule.findAll({
+      where: { id_doctor: idDoctor, hari, status_aktif: true },
+      include: [{ model: Doctor, as: 'doctor', where: { status_aktif: true }, attributes: ['id_doctor'] }],
+      order: [['jam_mulai', 'ASC']],
+    });
 
-    const [booked] = await pool.execute(
-      `SELECT jam_mulai
-       FROM appointments
-       WHERE id_doctor = ? AND tanggal = ? AND status <> 'Dibatalkan'`,
-      [idDoctor, tanggal]
-    );
+    const booked = await Appointment.findAll({
+      where: {
+        id_doctor: idDoctor,
+        tanggal,
+        status: { [Op.ne]: 'Dibatalkan' },
+      },
+      attributes: ['jam_mulai'],
+    });
     const bookedSet = new Set(booked.map((b) => String(b.jam_mulai).slice(0, 5)));
 
     const now = new Date();
-    const todayIso = new Date(now.getTime() + 7 * 3600000).toISOString().slice(0, 10);
-    const nowMinutes = new Date(now.getTime() + 7 * 3600000).getUTCHours() * 60 +
-      new Date(now.getTime() + 7 * 3600000).getUTCMinutes();
+    const wibNow = new Date(now.getTime() + 7 * 3600000);
+    const todayIso = wibNow.toISOString().slice(0, 10);
+    const nowMinutes = wibNow.getUTCHours() * 60 + wibNow.getUTCMinutes();
 
     const slots = [];
     for (const s of schedules) {
@@ -136,5 +206,7 @@ export async function getDoctorAvailability(req, res, next) {
       message: 'Jadwal dokter dimuat.',
       data: { idDoctor, tanggal, slots },
     });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }
