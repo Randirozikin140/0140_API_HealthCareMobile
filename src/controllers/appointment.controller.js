@@ -1,47 +1,100 @@
-import pool from '../config/db.js';
+import { Op } from 'sequelize';
+import {
+  sequelize,
+  Appointment,
+  Patient,
+  Doctor,
+  DoctorSchedule,
+  Polyclinic,
+  Specialization,
+  MedicalRecord,
+  User,
+} from '../models/index.js';
 
 const dayOfWeek = (date) => {
   const d = new Date(`${date}T00:00:00Z`).getUTCDay();
   return d === 0 ? 7 : d;
 };
 
-function mapAppointmentDto(r) {
+const VALID_TRANSITIONS = {
+  Menunggu: ['Dikonfirmasi', 'Dibatalkan'],
+  Dikonfirmasi: ['Selesai', 'Dibatalkan'],
+  Selesai: [],
+  Dibatalkan: [],
+};
+
+function mapAppointmentDto(a) {
   return {
-    idAppointment: r.id_appointment,
-    status: r.status,
-    tanggal: String(r.tanggal).slice(0, 10),
-    jamMulai: String(r.jam_mulai).slice(0, 5),
-    jamSelesai: String(r.jam_selesai).slice(0, 5),
-    keluhan: r.keluhan,
-    alasanBatal: r.alasan_batal || null,
-    pasien: { idPatient: r.id_patient, nama: r.nama_pasien },
-    dokter: {
-      idDoctor: r.id_doctor,
-      nama: r.nama_dokter,
-      namaPoliklinik: r.nama_poliklinik,
-      namaSpesialisasi: r.nama_spesialisasi,
+    idAppointment: Number(a.id_appointment),
+    status: a.status,
+    tanggal: String(a.tanggal).slice(0, 10),
+    jamMulai: String(a.jam_mulai).slice(0, 5),
+    jamSelesai: String(a.jam_selesai).slice(0, 5),
+    keluhan: a.keluhan,
+    alasanBatal: a.alasan_batal || null,
+    pasien: {
+      idPatient: Number(a.patient.id_patient),
+      nama: a.patient.user.nama,
     },
-    idRekamMedis: r.id_record || null,
+    dokter: {
+      idDoctor: Number(a.doctor.id_doctor),
+      nama: a.doctor.user.nama,
+      namaPoliklinik: a.doctor.polyclinic.nama,
+      namaSpesialisasi: a.doctor.specialization.nama,
+    },
+    idRekamMedis: a.medicalRecord && !a.medicalRecord.is_archived ? Number(a.medicalRecord.id_record) : null,
   };
 }
 
-async function fetchAppointmentDto(conn, idAppointment) {
-  const [rows] = await conn.execute(
-    `SELECT a.*, p.id_patient, pu.nama AS nama_pasien,
-            du.nama AS nama_dokter, poli.nama AS nama_poliklinik,
-            spec.nama AS nama_spesialisasi, mr.id_record
-     FROM appointments a
-     JOIN patients p ON p.id_patient = a.id_patient
-     JOIN users pu ON pu.id_user = p.id_user
-     JOIN doctors d ON d.id_doctor = a.id_doctor
-     JOIN users du ON du.id_user = d.id_user
-     JOIN polyclinics poli ON poli.id_polyclinic = d.id_polyclinic
-     JOIN specializations spec ON spec.id_specialization = d.id_specialization
-     LEFT JOIN medical_records mr ON mr.id_appointment = a.id_appointment
-     WHERE a.id_appointment = ? LIMIT 1`,
-    [idAppointment]
-  );
-  return rows[0] ? mapAppointmentDto(rows[0]) : null;
+const APPOINTMENT_INCLUDE = [
+  {
+    model: Patient,
+    as: 'patient',
+    include: [{ model: User, as: 'user', attributes: ['id_user', 'nama'] }],
+  },
+  {
+    model: Doctor,
+    as: 'doctor',
+    include: [
+      { model: User, as: 'user', attributes: ['id_user', 'nama'] },
+      { model: Polyclinic, as: 'polyclinic', attributes: ['id_polyclinic', 'nama'] },
+      { model: Specialization, as: 'specialization', attributes: ['id_specialization', 'nama'] },
+    ],
+  },
+  {
+    model: MedicalRecord,
+    as: 'medicalRecord',
+    attributes: ['id_record', 'is_archived'],
+    required: false,
+  },
+];
+
+async function findAppointmentDto(idAppointment, transaction) {
+  const row = await Appointment.findByPk(idAppointment, {
+    include: APPOINTMENT_INCLUDE,
+    transaction,
+  });
+  return row ? mapAppointmentDto(row) : null;
+}
+
+function findMatchingSlot(schedules, jamMulai) {
+  const [hs, ms] = jamMulai.split(':').map(Number);
+  const requested = hs * 60 + ms;
+  return schedules.find((s) => {
+    const [h1, m1] = String(s.jam_mulai).split(':').map(Number);
+    const [h2, m2] = String(s.jam_selesai).split(':').map(Number);
+    const start = h1 * 60 + m1;
+    const end = h2 * 60 + m2;
+    const step = Number(s.durasi_slot_menit);
+    return requested >= start && requested + step <= end && (requested - start) % step === 0;
+  });
+}
+
+function computeEndTime(jamMulai, durationMinutes) {
+  const [hs, ms] = jamMulai.split(':').map(Number);
+  return new Date(Date.UTC(2000, 0, 1, hs, ms + Number(durationMinutes)))
+    .toISOString()
+    .slice(11, 19);
 }
 
 export async function createAppointment(req, res, next) {
@@ -51,199 +104,281 @@ export async function createAppointment(req, res, next) {
   const jamMulai = jamMulaiRaw.length === 5 ? `${jamMulaiRaw}:00` : jamMulaiRaw;
   const keluhan = req.body.keluhan;
 
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    const [patientRows] = await conn.execute('SELECT id_patient FROM patients WHERE id_user = ?', [req.user.id_user]);
-    if (!patientRows.length) {
-      await conn.rollback();
-      return res.status(403).json({ success: false, message: 'Profil pasien tidak ditemukan.' });
-    }
-    const idPatient = patientRows[0].id_patient;
+    const dto = await sequelize.transaction(async (t) => {
+      const patient = await Patient.findOne({
+        where: { id_user: req.user.id_user },
+        transaction: t,
+      });
+      if (!patient) {
+        const err = new Error('Profil pasien tidak ditemukan.');
+        err.statusCode = 403;
+        throw err;
+      }
 
-    const [doctorRows] = await conn.execute(
-      `SELECT d.id_doctor, ds.jam_mulai AS schedule_start, ds.jam_selesai AS schedule_end,
-              ds.durasi_slot_menit, ds.hari
-       FROM doctors d
-       JOIN doctor_schedules ds ON ds.id_doctor = d.id_doctor
-       WHERE d.id_doctor = ? AND d.status_aktif = 1 AND ds.status_aktif = 1 AND ds.hari = ?
-       FOR UPDATE`,
-      [idDoctor, dayOfWeek(tanggal)]
-    );
+      // Lock baris dokter untuk mencegah race condition booking bersamaan
+      const doctor = await Doctor.findOne({
+        where: { id_doctor: idDoctor, status_aktif: true },
+        lock: t.LOCK.UPDATE,
+        transaction: t,
+      });
+      if (!doctor) {
+        const err = new Error('Dokter tidak ditemukan atau tidak aktif.');
+        err.statusCode = 404;
+        throw err;
+      }
 
-    const [hs, ms] = jamMulai.split(':').map(Number);
-    const requested = hs * 60 + ms;
-    const slot = doctorRows.find((s) => {
-      const [h1, m1] = s.schedule_start.split(':').map(Number);
-      const [h2, m2] = s.schedule_end.split(':').map(Number);
-      const start = h1 * 60 + m1;
-      const end = h2 * 60 + m2;
-      return requested >= start && requested + s.durasi_slot_menit <= end &&
-        (requested - start) % s.durasi_slot_menit === 0;
+      const schedules = await DoctorSchedule.findAll({
+        where: { id_doctor: idDoctor, hari: dayOfWeek(tanggal), status_aktif: true },
+        transaction: t,
+      });
+
+      const slot = findMatchingSlot(schedules, jamMulai);
+      if (!slot) {
+        const err = new Error('Slot tidak sesuai jadwal praktik dokter.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const patientClash = await Appointment.findOne({
+        where: {
+          id_patient: patient.id_patient,
+          tanggal,
+          jam_mulai: jamMulai,
+          status: { [Op.ne]: 'Dibatalkan' },
+        },
+        transaction: t,
+      });
+      if (patientClash) {
+        const err = new Error('Anda sudah memiliki janji temu aktif pada tanggal dan jam yang sama.');
+        err.statusCode = 409;
+        err.code = 'PASIEN_BENTROK';
+        throw err;
+      }
+
+      const created = await Appointment.create(
+        {
+          id_patient: patient.id_patient,
+          id_doctor: idDoctor,
+          tanggal,
+          jam_mulai: jamMulai,
+          jam_selesai: computeEndTime(jamMulai, slot.durasi_slot_menit),
+          keluhan: keluhan.trim(),
+          status: 'Menunggu',
+        },
+        { transaction: t }
+      );
+
+      return findAppointmentDto(created.id_appointment, t);
     });
 
-    if (!slot) {
-      await conn.rollback();
-      return res.status(400).json({ success: false, message: 'Slot tidak sesuai jadwal praktik dokter.' });
-    }
-
-    const jamSelesai = new Date(Date.UTC(2000, 0, 1, hs, ms + Number(slot.durasi_slot_menit)))
-      .toISOString()
-      .slice(11, 19);
-
-    // Cek bentrok waktu pasien sendiri
-    const [patientClash] = await conn.execute(
-      `SELECT id_appointment FROM appointments
-       WHERE id_patient = ? AND tanggal = ? AND jam_mulai = ? AND status <> 'Dibatalkan' LIMIT 1`,
-      [idPatient, tanggal, jamMulai]
-    );
-    if (patientClash.length) {
-      await conn.rollback();
-      return res.status(409).json({
-        success: false,
-        code: 'PASIEN_BENTROK',
-        message: 'Anda sudah memiliki janji temu aktif pada tanggal dan jam yang sama.',
-      });
-    }
-
-    const [result] = await conn.execute(
-      `INSERT INTO appointments (id_patient, id_doctor, tanggal, jam_mulai, jam_selesai, keluhan, status)
-       VALUES (?, ?, ?, ?, ?, ?, 'Menunggu')`,
-      [idPatient, idDoctor, tanggal, jamMulai, jamSelesai, keluhan.trim()]
-    );
-    const dto = await fetchAppointmentDto(conn, result.insertId);
-    await conn.commit();
     res.status(201).json({ success: true, message: 'Janji temu berhasil dibuat.', data: dto });
   } catch (e) {
-    await conn.rollback();
-    if (e.code === 'ER_DUP_ENTRY') {
+    if (e.name === 'SequelizeUniqueConstraintError' || e.parent?.code === '23505') {
       return res.status(409).json({
         success: false,
         code: 'SLOT_TERISI',
         message: 'Slot sudah dipesan pasien lain. Silakan pilih slot waktu lainnya.',
       });
     }
+    if (e.code === 'PASIEN_BENTROK') {
+      return res.status(409).json({ success: false, code: 'PASIEN_BENTROK', message: e.message });
+    }
     next(e);
-  } finally {
-    conn.release();
   }
 }
 
 export async function listAppointments(req, res, next) {
   try {
     const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 100);
-    const where = [];
-    const params = [];
+    const where = {};
 
     if (req.user.role === 'Pasien') {
-      where.push('p.id_user = ?');
-      params.push(req.user.id_user);
+      where['$patient.id_user$'] = req.user.id_user;
     } else if (req.user.role === 'Dokter') {
-      where.push('d.id_user = ?');
-      params.push(req.user.id_user);
-    }
-    if (req.query.status) {
-      where.push('a.status = ?');
-      params.push(String(req.query.status));
-    }
-    if (req.query.date) {
-      where.push('a.tanggal = ?');
-      params.push(String(req.query.date));
-    }
-    if (req.query.q) {
-      const like = `%${String(req.query.q).trim()}%`;
-      where.push('(du.nama LIKE ? OR pu.nama LIKE ? OR poli.nama LIKE ? OR a.keluhan LIKE ?)');
-      params.push(like, like, like, like);
+      where['$doctor.id_user$'] = req.user.id_user;
     }
 
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const [rows] = await pool.execute(
-      `SELECT a.*, p.id_patient, pu.nama AS nama_pasien,
-              du.nama AS nama_dokter, poli.nama AS nama_poliklinik,
-              spec.nama AS nama_spesialisasi, mr.id_record
-       FROM appointments a
-       JOIN patients p ON p.id_patient = a.id_patient
-       JOIN users pu ON pu.id_user = p.id_user
-       JOIN doctors d ON d.id_doctor = a.id_doctor
-       JOIN users du ON du.id_user = d.id_user
-       JOIN polyclinics poli ON poli.id_polyclinic = d.id_polyclinic
-       JOIN specializations spec ON spec.id_specialization = d.id_specialization
-       LEFT JOIN medical_records mr ON mr.id_appointment = a.id_appointment
-       ${whereSql}
-       ORDER BY a.tanggal DESC, a.jam_mulai DESC
-       LIMIT ${limit}`,
-      params
-    );
+    if (req.query.status) where.status = String(req.query.status);
+    if (req.query.date) where.tanggal = String(req.query.date);
+
+    if (req.query.q && String(req.query.q).trim()) {
+      const like = `%${String(req.query.q).trim()}%`;
+      where[Op.or] = [
+        { '$doctor.user.nama$': { [Op.iLike]: like } },
+        { '$patient.user.nama$': { [Op.iLike]: like } },
+        { '$doctor.polyclinic.nama$': { [Op.iLike]: like } },
+        { keluhan: { [Op.iLike]: like } },
+      ];
+    }
+
+    const rows = await Appointment.findAll({
+      where,
+      include: APPOINTMENT_INCLUDE,
+      order: [
+        ['tanggal', 'DESC'],
+        ['jam_mulai', 'DESC'],
+      ],
+      limit,
+      subQuery: false,
+    });
+
     res.json({
       success: true,
       message: 'Daftar janji temu dimuat.',
       data: { items: rows.map(mapAppointmentDto), limit, nextCursor: null },
     });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
+}
+
+export async function getAppointmentDetail(req, res, next) {
+  try {
+    const row = await Appointment.findByPk(Number(req.params.id), { include: APPOINTMENT_INCLUDE });
+    if (!row) return res.status(404).json({ success: false, message: 'Janji temu tidak ditemukan.' });
+
+    const allowed =
+      req.user.role === 'Admin' ||
+      (req.user.role === 'Pasien' && Number(row.patient.id_user) === req.user.id_user) ||
+      (req.user.role === 'Dokter' && Number(row.doctor.id_user) === req.user.id_user);
+    if (!allowed) {
+      return res.status(403).json({ success: false, message: 'Tidak memiliki akses ke janji temu ini.' });
+    }
+
+    res.json({ success: true, message: 'Detail janji temu dimuat.', data: mapAppointmentDto(row) });
+  } catch (e) {
+    next(e);
+  }
+}
+
+export async function updateAppointment(req, res, next) {
+  const id = Number(req.params.id);
+  const { tanggal, keluhan } = req.body;
+  const jamMulaiRaw = req.body.jamMulai ?? req.body.jam_mulai;
+
+  try {
+    const dto = await sequelize.transaction(async (t) => {
+      const appt = await Appointment.findByPk(id, {
+        include: [
+          { model: Patient, as: 'patient', attributes: ['id_patient', 'id_user'] },
+          { model: Doctor, as: 'doctor', attributes: ['id_doctor', 'status_aktif'] },
+        ],
+        lock: t.LOCK.UPDATE,
+        transaction: t,
+      });
+
+      if (!appt) {
+        const err = new Error('Janji temu tidak ditemukan.');
+        err.statusCode = 404;
+        throw err;
+      }
+      if (req.user.role === 'Pasien' && Number(appt.patient.id_user) !== req.user.id_user) {
+        const err = new Error('Bukan janji temu milik Anda.');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (!['Menunggu', 'Dikonfirmasi'].includes(appt.status)) {
+        const err = new Error('Janji temu yang sudah selesai atau dibatalkan tidak dapat diubah.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const nextTanggal = tanggal ?? String(appt.tanggal).slice(0, 10);
+      const nextJamRaw = jamMulaiRaw ?? String(appt.jam_mulai).slice(0, 5);
+      const nextJam = nextJamRaw.length === 5 ? `${nextJamRaw}:00` : nextJamRaw;
+      let nextJamSelesai = appt.jam_selesai;
+
+      if (tanggal !== undefined || jamMulaiRaw !== undefined) {
+        const schedules = await DoctorSchedule.findAll({
+          where: { id_doctor: appt.id_doctor, hari: dayOfWeek(nextTanggal), status_aktif: true },
+          transaction: t,
+        });
+        const slot = findMatchingSlot(schedules, nextJam);
+        if (!slot) {
+          const err = new Error('Jadwal baru tidak sesuai jam praktik dokter.');
+          err.statusCode = 400;
+          throw err;
+        }
+        nextJamSelesai = computeEndTime(nextJam, slot.durasi_slot_menit);
+      }
+
+      await appt.update(
+        {
+          tanggal: nextTanggal,
+          jam_mulai: nextJam,
+          jam_selesai: nextJamSelesai,
+          keluhan: keluhan !== undefined ? keluhan.trim() : appt.keluhan,
+        },
+        { transaction: t }
+      );
+
+      return findAppointmentDto(id, t);
+    });
+
+    res.json({ success: true, message: 'Janji temu berhasil diperbarui.', data: dto });
+  } catch (e) {
+    if (e.name === 'SequelizeUniqueConstraintError' || e.parent?.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        code: 'SLOT_TERISI',
+        message: 'Slot baru sudah dipesan pasien lain.',
+      });
+    }
+    next(e);
+  }
 }
 
 export async function cancelAppointment(req, res, next) {
   try {
     const id = Number(req.params.id);
     const alasan = req.body?.alasan ? String(req.body.alasan).trim() : null;
-    const [rows] = await pool.execute(
-      `SELECT a.id_appointment, a.status, p.id_user AS patient_user
-       FROM appointments a
-       JOIN patients p ON p.id_patient = a.id_patient
-       WHERE a.id_appointment = ?`,
-      [id]
-    );
-    const a = rows[0];
-    if (!a) return res.status(404).json({ success: false, message: 'Janji temu tidak ditemukan.' });
-    if (req.user.role === 'Pasien' && a.patient_user !== req.user.id_user) {
+
+    const appt = await Appointment.findByPk(id, {
+      include: [{ model: Patient, as: 'patient', attributes: ['id_user'] }],
+    });
+    if (!appt) return res.status(404).json({ success: false, message: 'Janji temu tidak ditemukan.' });
+    if (req.user.role === 'Pasien' && Number(appt.patient.id_user) !== req.user.id_user) {
       return res.status(403).json({ success: false, message: 'Bukan janji temu milik Anda.' });
     }
     if (!['Pasien', 'Admin'].includes(req.user.role)) {
       return res.status(403).json({ success: false, message: 'Tidak diizinkan membatalkan janji temu.' });
     }
-    if (!['Menunggu', 'Dikonfirmasi'].includes(a.status)) {
+    if (!['Menunggu', 'Dikonfirmasi'].includes(appt.status)) {
       return res.status(409).json({ success: false, message: 'Status janji temu tidak dapat dibatalkan.' });
     }
-    await pool.execute(
-      "UPDATE appointments SET status = 'Dibatalkan', alasan_batal = ? WHERE id_appointment = ?",
-      [alasan, id]
-    );
-    const dto = await fetchAppointmentDto(pool, id);
-    res.json({ success: true, message: 'Janji temu berhasil dibatalkan.', data: dto });
-  } catch (e) { next(e); }
-}
 
-const VALID_TRANSITIONS = {
-  Menunggu: ['Dikonfirmasi', 'Dibatalkan'],
-  Dikonfirmasi: ['Selesai', 'Dibatalkan'],
-  Selesai: [],
-  Dibatalkan: [],
-};
+    await appt.update({ status: 'Dibatalkan', alasan_batal: alasan });
+    const dto = await findAppointmentDto(id);
+    res.json({ success: true, message: 'Janji temu berhasil dibatalkan.', data: dto });
+  } catch (e) {
+    next(e);
+  }
+}
 
 export async function updateAppointmentStatus(req, res, next) {
   try {
     const id = Number(req.params.id);
     const { status } = req.body;
-    const [rows] = await pool.execute(
-      `SELECT a.id_appointment, a.status, d.id_user AS doctor_user
-       FROM appointments a
-       JOIN doctors d ON d.id_doctor = a.id_doctor
-       WHERE a.id_appointment = ?`,
-      [id]
-    );
-    const a = rows[0];
-    if (!a) return res.status(404).json({ success: false, message: 'Janji temu tidak ditemukan.' });
-    if (req.user.role === 'Dokter' && a.doctor_user !== req.user.id_user) {
+
+    const appt = await Appointment.findByPk(id, {
+      include: [{ model: Doctor, as: 'doctor', attributes: ['id_user'] }],
+    });
+    if (!appt) return res.status(404).json({ success: false, message: 'Janji temu tidak ditemukan.' });
+    if (req.user.role === 'Dokter' && Number(appt.doctor.id_user) !== req.user.id_user) {
       return res.status(403).json({ success: false, message: 'Janji temu ini bukan milik Anda.' });
     }
-    if (!VALID_TRANSITIONS[a.status]?.includes(status)) {
+    if (!VALID_TRANSITIONS[appt.status]?.includes(status)) {
       return res.status(409).json({
         success: false,
-        message: `Perubahan status dari ${a.status} ke ${status} tidak diizinkan.`,
+        message: `Perubahan status dari ${appt.status} ke ${status} tidak diizinkan.`,
       });
     }
-    await pool.execute('UPDATE appointments SET status = ? WHERE id_appointment = ?', [status, id]);
-    const dto = await fetchAppointmentDto(pool, id);
+
+    await appt.update({ status });
+    const dto = await findAppointmentDto(id);
     res.json({ success: true, message: 'Status janji temu diperbarui.', data: dto });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }
