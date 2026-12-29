@@ -1,261 +1,360 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
-import pool from '../config/db.js';
+import { Op } from 'sequelize';
+import {
+  sequelize,
+  MedicalRecord,
+  MedicalRecordFile,
+  Appointment,
+  Patient,
+  Doctor,
+  Specialization,
+  User,
+} from '../models/index.js';
 import { buildPrescriptionPdf } from '../utils/pdf.js';
+import { saveUploadedFile, readStoredFile, deleteStoredFile } from '../utils/storage.js';
 
-function mapRecordDto(r, files = []) {
+function mapRecordDto(mr) {
+  const appt = mr.appointment;
   return {
-    idRecord: r.id_record,
-    idAppointment: r.id_appointment,
-    tanggalPemeriksaan: String(r.tanggal_pemeriksaan),
-    diagnosis: r.diagnosis,
-    tindakan: r.tindakan || null,
-    resep: r.resep || null,
-    catatan: r.catatan || null,
-    aksesPasien: Boolean(r.akses_pasien),
-    pasien: { idPatient: r.id_patient, nama: r.nama_pasien },
-    dokter: { idDoctor: r.id_doctor, nama: r.nama_dokter, namaSpesialisasi: r.nama_spesialisasi },
-    berkas: files.map((f) => ({
-      idFile: f.id_file,
+    idRecord: Number(mr.id_record),
+    idAppointment: Number(mr.id_appointment),
+    tanggalPemeriksaan: new Date(mr.tanggal_pemeriksaan).toISOString(),
+    diagnosis: mr.diagnosis,
+    tindakan: mr.tindakan || null,
+    resep: mr.resep || null,
+    catatan: mr.catatan || null,
+    aksesPasien: Boolean(mr.akses_pasien),
+    isArchived: Boolean(mr.is_archived),
+    pasien: {
+      idPatient: Number(appt.patient.id_patient),
+      nama: appt.patient.user.nama,
+    },
+    dokter: {
+      idDoctor: Number(appt.doctor.id_doctor),
+      nama: appt.doctor.user.nama,
+      namaSpesialisasi: appt.doctor.specialization.nama,
+    },
+    berkas: (mr.files || []).map((f) => ({
+      idFile: Number(f.id_file),
       namaFile: f.nama_file,
       mimeType: f.mime_type,
       ukuranBytes: Number(f.ukuran_bytes),
-      uploadedAt: String(f.uploaded_at),
+      storageProvider: f.storage_provider,
+      uploadedAt: new Date(f.uploaded_at).toISOString(),
     })),
   };
 }
 
-async function fetchRecordWithFiles(idRecord) {
-  const [rows] = await pool.execute(
-    `SELECT mr.*, a.id_patient, a.id_doctor,
-            p.id_user AS patient_user, pu.nama AS nama_pasien,
-            d.id_user AS doctor_user, du.nama AS nama_dokter,
-            spec.nama AS nama_spesialisasi
-     FROM medical_records mr
-     JOIN appointments a ON a.id_appointment = mr.id_appointment
-     JOIN patients p ON p.id_patient = a.id_patient
-     JOIN users pu ON pu.id_user = p.id_user
-     JOIN doctors d ON d.id_doctor = a.id_doctor
-     JOIN users du ON du.id_user = d.id_user
-     JOIN specializations spec ON spec.id_specialization = d.id_specialization
-     WHERE mr.id_record = ? LIMIT 1`,
-    [idRecord]
-  );
-  const record = rows[0];
-  if (!record) return null;
-  const [files] = await pool.execute(
-    'SELECT id_file, nama_file, mime_type, ukuran_bytes, uploaded_at FROM medical_record_files WHERE id_record = ? ORDER BY uploaded_at DESC',
-    [idRecord]
-  );
-  return { raw: record, dto: mapRecordDto(record, files) };
+const RECORD_INCLUDE = [
+  {
+    model: Appointment,
+    as: 'appointment',
+    include: [
+      { model: Patient, as: 'patient', include: [{ model: User, as: 'user', attributes: ['id_user', 'nama'] }] },
+      {
+        model: Doctor,
+        as: 'doctor',
+        include: [
+          { model: User, as: 'user', attributes: ['id_user', 'nama'] },
+          { model: Specialization, as: 'specialization', attributes: ['nama'] },
+        ],
+      },
+    ],
+  },
+  {
+    model: MedicalRecordFile,
+    as: 'files',
+    required: false,
+  },
+];
+
+async function fetchRecordById(idRecord, transaction) {
+  return MedicalRecord.findByPk(idRecord, {
+    include: RECORD_INCLUDE,
+    order: [[{ model: MedicalRecordFile, as: 'files' }, 'uploaded_at', 'DESC']],
+    transaction,
+  });
 }
 
 export async function createMedicalRecord(req, res, next) {
   const idAppointment = Number(req.body.idAppointment ?? req.body.id_appointment);
   const tanggalPemeriksaan = req.body.tanggalPemeriksaan ?? req.body.tanggal_pemeriksaan;
   const { diagnosis, tindakan, resep, catatan } = req.body;
-  const aksesPasien = req.body.aksesPasien === undefined ? 1 : (req.body.aksesPasien ? 1 : 0);
+  const aksesPasien = req.body.aksesPasien === undefined ? true : Boolean(req.body.aksesPasien);
 
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    const [rows] = await conn.execute(
-      `SELECT a.id_appointment, d.id_doctor, d.id_user AS doctor_user
-       FROM appointments a
-       JOIN doctors d ON d.id_doctor = a.id_doctor
-       WHERE a.id_appointment = ? FOR UPDATE`,
-      [idAppointment]
-    );
-    const a = rows[0];
-    if (!a) {
-      await conn.rollback();
-      return res.status(404).json({ success: false, message: 'Janji temu tidak ditemukan.' });
-    }
-    if (a.doctor_user !== req.user.id_user) {
-      await conn.rollback();
-      return res.status(403).json({ success: false, message: 'Anda bukan dokter yang ditugaskan.' });
-    }
-    const [result] = await conn.execute(
-      `INSERT INTO medical_records (id_appointment, tanggal_pemeriksaan, diagnosis, tindakan, resep, catatan, akses_pasien)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [idAppointment, tanggalPemeriksaan, diagnosis.trim(), tindakan || null, resep || null, catatan || null, aksesPasien]
-    );
-    await conn.execute(
-      "UPDATE appointments SET status = 'Selesai' WHERE id_appointment = ? AND status IN ('Menunggu', 'Dikonfirmasi')",
-      [idAppointment]
-    );
-    await conn.commit();
-    const saved = await fetchRecordWithFiles(result.insertId);
-    res.status(201).json({ success: true, message: 'Rekam medis tersimpan.', data: saved.dto });
+    const saved = await sequelize.transaction(async (t) => {
+      const appt = await Appointment.findByPk(idAppointment, {
+        include: [{ model: Doctor, as: 'doctor', attributes: ['id_doctor', 'id_user'] }],
+        lock: t.LOCK.UPDATE,
+        transaction: t,
+      });
+      if (!appt) {
+        const err = new Error('Janji temu tidak ditemukan.');
+        err.statusCode = 404;
+        throw err;
+      }
+      if (Number(appt.doctor.id_user) !== req.user.id_user) {
+        const err = new Error('Anda bukan dokter yang ditugaskan.');
+        err.statusCode = 403;
+        throw err;
+      }
+
+      const created = await MedicalRecord.create(
+        {
+          id_appointment: idAppointment,
+          tanggal_pemeriksaan: new Date(tanggalPemeriksaan),
+          diagnosis: diagnosis.trim(),
+          tindakan: tindakan || null,
+          resep: resep || null,
+          catatan: catatan || null,
+          akses_pasien: aksesPasien,
+        },
+        { transaction: t }
+      );
+
+      if (['Menunggu', 'Dikonfirmasi'].includes(appt.status)) {
+        await appt.update({ status: 'Selesai' }, { transaction: t });
+      }
+      return fetchRecordById(created.id_record, t);
+    });
+
+    res.status(201).json({ success: true, message: 'Rekam medis tersimpan.', data: mapRecordDto(saved) });
   } catch (e) {
-    await conn.rollback();
     next(e);
-  } finally {
-    conn.release();
   }
 }
 
 export async function updateMedicalRecord(req, res, next) {
   try {
     const idRecord = Number(req.params.id);
-    const found = await fetchRecordWithFiles(idRecord);
+    const found = await fetchRecordById(idRecord);
     if (!found) return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
-    if (found.raw.doctor_user !== req.user.id_user) {
+    if (Number(found.appointment.doctor.id_user) !== req.user.id_user) {
       return res.status(403).json({ success: false, message: 'Hanya dokter penulis yang dapat mengubah rekam medis.' });
     }
+
     const { diagnosis, tindakan, resep, catatan, aksesPasien } = req.body;
-    await pool.execute(
-      `UPDATE medical_records
-       SET diagnosis = COALESCE(?, diagnosis),
-           tindakan = COALESCE(?, tindakan),
-           resep = COALESCE(?, resep),
-           catatan = COALESCE(?, catatan),
-           akses_pasien = COALESCE(?, akses_pasien)
-       WHERE id_record = ?`,
-      [
-        diagnosis !== undefined ? diagnosis.trim() : null,
-        tindakan !== undefined ? tindakan : null,
-        resep !== undefined ? resep : null,
-        catatan !== undefined ? catatan : null,
-        aksesPasien !== undefined ? (aksesPasien ? 1 : 0) : null,
-        idRecord,
-      ]
-    );
-    const updated = await fetchRecordWithFiles(idRecord);
-    res.json({ success: true, message: 'Rekam medis diperbarui.', data: updated.dto });
-  } catch (e) { next(e); }
+    const updates = {};
+    if (diagnosis !== undefined) updates.diagnosis = diagnosis.trim();
+    if (tindakan !== undefined) updates.tindakan = tindakan;
+    if (resep !== undefined) updates.resep = resep;
+    if (catatan !== undefined) updates.catatan = catatan;
+    if (aksesPasien !== undefined) updates.akses_pasien = Boolean(aksesPasien);
+
+    await found.update(updates);
+    const updated = await fetchRecordById(idRecord);
+    res.json({ success: true, message: 'Rekam medis diperbarui.', data: mapRecordDto(updated) });
+  } catch (e) {
+    next(e);
+  }
+}
+
+export async function archiveMedicalRecord(req, res, next) {
+  try {
+    const idRecord = Number(req.params.id);
+    const found = await fetchRecordById(idRecord);
+    if (!found) return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
+    if (Number(found.appointment.doctor.id_user) !== req.user.id_user) {
+      return res.status(403).json({ success: false, message: 'Hanya dokter penulis yang dapat mengarsipkan rekam medis.' });
+    }
+
+    // Soft-delete / arsip (FR-MED-06: tidak dihapus permanen agar audit terjaga)
+    await found.update({ is_archived: true, archived_at: new Date(), akses_pasien: false });
+    res.json({ success: true, message: 'Rekam medis berhasil diarsipkan.', data: { idRecord, isArchived: true } });
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function listMedicalRecords(req, res, next) {
   try {
     const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 100);
-    let sql = `SELECT mr.*, a.id_patient, a.id_doctor,
-                      p.id_user AS patient_user, pu.nama AS nama_pasien,
-                      d.id_user AS doctor_user, du.nama AS nama_dokter,
-                      spec.nama AS nama_spesialisasi
-               FROM medical_records mr
-               JOIN appointments a ON a.id_appointment = mr.id_appointment
-               JOIN patients p ON p.id_patient = a.id_patient
-               JOIN users pu ON pu.id_user = p.id_user
-               JOIN doctors d ON d.id_doctor = a.id_doctor
-               JOIN users du ON du.id_user = d.id_user
-               JOIN specializations spec ON spec.id_specialization = d.id_specialization`;
-    const params = [];
+    const where = { is_archived: false };
+
     if (req.user.role === 'Pasien') {
-      sql += ' WHERE p.id_user = ? AND mr.akses_pasien = 1';
-      params.push(req.user.id_user);
+      where['$appointment.patient.id_user$'] = req.user.id_user;
+      where.akses_pasien = true;
     } else if (req.user.role === 'Dokter') {
-      sql += ' WHERE d.id_user = ?';
-      params.push(req.user.id_user);
+      where['$appointment.doctor.id_user$'] = req.user.id_user;
     }
-    sql += ` ORDER BY mr.tanggal_pemeriksaan DESC LIMIT ${limit}`;
-    const [rows] = await pool.execute(sql, params);
+
+    if (req.query.q && String(req.query.q).trim()) {
+      const like = `%${String(req.query.q).trim()}%`;
+      where[Op.or] = [
+        { diagnosis: { [Op.iLike]: like } },
+        { tindakan: { [Op.iLike]: like } },
+        { resep: { [Op.iLike]: like } },
+        { '$appointment.patient.user.nama$': { [Op.iLike]: like } },
+        { '$appointment.doctor.user.nama$': { [Op.iLike]: like } },
+      ];
+    }
+
+    const rows = await MedicalRecord.findAll({
+      where,
+      include: [RECORD_INCLUDE[0]], // list ringkas 1:1 agar LIMIT akurat tanpa duplikasi baris hasMany files
+      order: [['tanggal_pemeriksaan', 'DESC']],
+      limit,
+      subQuery: false,
+    });
+
     res.json({
       success: true,
       message: 'Daftar rekam medis dimuat.',
-      data: { items: rows.map((r) => mapRecordDto(r, [])), limit, nextCursor: null },
+      data: { items: rows.map(mapRecordDto), limit, nextCursor: null },
     });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function getMedicalRecordDetail(req, res, next) {
   try {
     const idRecord = Number(req.params.id);
-    const found = await fetchRecordWithFiles(idRecord);
-    if (!found) return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
+    const found = await fetchRecordById(idRecord);
+    if (!found || found.is_archived) {
+      return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
+    }
     const allowed =
-      (req.user.role === 'Pasien' && found.raw.patient_user === req.user.id_user && found.raw.akses_pasien === 1) ||
-      (req.user.role === 'Dokter' && found.raw.doctor_user === req.user.id_user);
+      (req.user.role === 'Pasien' &&
+        Number(found.appointment.patient.id_user) === req.user.id_user &&
+        found.akses_pasien) ||
+      (req.user.role === 'Dokter' && Number(found.appointment.doctor.id_user) === req.user.id_user);
     if (!allowed) {
       return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke rekam medis ini.' });
     }
-    res.json({ success: true, message: 'Detail rekam medis dimuat.', data: found.dto });
-  } catch (e) { next(e); }
+    res.json({ success: true, message: 'Detail rekam medis dimuat.', data: mapRecordDto(found) });
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function uploadRecordFile(req, res, next) {
   try {
-    const [rows] = await pool.execute(
-      `SELECT mr.id_record, d.id_user AS doctor_user
-       FROM medical_records mr
-       JOIN appointments a ON a.id_appointment = mr.id_appointment
-       JOIN doctors d ON d.id_doctor = a.id_doctor
-       WHERE mr.id_record = ?`,
-      [Number(req.params.id)]
-    );
-    const record = rows[0];
-    if (!record) return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
-    if (record.doctor_user !== req.user.id_user) {
-      return res.status(403).json({ success: false, message: 'Hanya dokter penanggung jawab yang dapat mengunggah dokumen.' });
+    const found = await fetchRecordById(Number(req.params.id));
+    if (!found || found.is_archived) {
+      return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
     }
-    if (!req.file) return res.status(400).json({ success: false, message: 'File PDF/JPG/PNG wajib diunggah.' });
-    const [ins] = await pool.execute(
-      'INSERT INTO medical_record_files (id_record, nama_file, storage_path, mime_type, ukuran_bytes) VALUES (?, ?, ?, ?, ?)',
-      [record.id_record, req.file.originalname, req.file.path, req.file.mimetype, req.file.size]
-    );
+    if (Number(found.appointment.doctor.id_user) !== req.user.id_user) {
+      return res.status(403).json({
+        success: false,
+        message: 'Hanya dokter penanggung jawab yang dapat mengunggah dokumen.',
+      });
+    }
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: 'File PDF/JPG/PNG wajib diunggah.' });
+    }
+
+    const stored = await saveUploadedFile({
+      originalName: req.file.originalname,
+      buffer: req.file.buffer,
+      mimeType: req.file.mimetype,
+      idRecord: found.id_record,
+    });
+
+    const created = await MedicalRecordFile.create({
+      id_record: found.id_record,
+      nama_file: req.file.originalname,
+      storage_path: stored.storagePath,
+      storage_provider: stored.storageProvider,
+      mime_type: req.file.mimetype,
+      ukuran_bytes: req.file.size,
+    });
+
     res.status(201).json({
       success: true,
       message: 'Dokumen berhasil diunggah.',
       data: {
-        idFile: ins.insertId,
-        namaFile: req.file.originalname,
-        mimeType: req.file.mimetype,
-        ukuranBytes: req.file.size,
-        uploadedAt: new Date().toISOString(),
+        idFile: Number(created.id_file),
+        namaFile: created.nama_file,
+        mimeType: created.mime_type,
+        ukuranBytes: Number(created.ukuran_bytes),
+        storageProvider: created.storage_provider,
+        uploadedAt: new Date(created.uploaded_at).toISOString(),
       },
     });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function downloadRecordFile(req, res, next) {
   try {
-    const [rows] = await pool.execute(
-      `SELECT f.*, mr.akses_pasien, p.id_user AS patient_user, d.id_user AS doctor_user
-       FROM medical_record_files f
-       JOIN medical_records mr ON mr.id_record = f.id_record
-       JOIN appointments a ON a.id_appointment = mr.id_appointment
-       JOIN patients p ON p.id_patient = a.id_patient
-       JOIN doctors d ON d.id_doctor = a.id_doctor
-       WHERE f.id_file = ?`,
-      [Number(req.params.fileId)]
-    );
-    const f = rows[0];
-    if (!f) return res.status(404).json({ success: false, message: 'Dokumen tidak ditemukan.' });
+    const f = await MedicalRecordFile.findByPk(Number(req.params.fileId), {
+      include: [{ model: MedicalRecord, as: 'medicalRecord', include: RECORD_INCLUDE }],
+    });
+    if (!f || f.medicalRecord.is_archived) {
+      return res.status(404).json({ success: false, message: 'Dokumen tidak ditemukan.' });
+    }
+
+    const mr = f.medicalRecord;
     const allowed =
-      (req.user.role === 'Pasien' && f.patient_user === req.user.id_user && f.akses_pasien === 1) ||
-      (req.user.role === 'Dokter' && f.doctor_user === req.user.id_user);
+      (req.user.role === 'Pasien' &&
+        Number(mr.appointment.patient.id_user) === req.user.id_user &&
+        mr.akses_pasien) ||
+      (req.user.role === 'Dokter' && Number(mr.appointment.doctor.id_user) === req.user.id_user);
     if (!allowed) {
       return res.status(403).json({ success: false, message: 'Tidak memiliki akses ke dokumen ini.' });
     }
-    await fs.access(f.storage_path);
-    res.download(f.storage_path, path.basename(f.nama_file));
-  } catch (e) { next(e); }
+
+    const buffer = await readStoredFile(f);
+    res.setHeader('Content-Type', f.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(f.nama_file)}"`);
+    res.send(buffer);
+  } catch (e) {
+    next(e);
+  }
+}
+
+export async function deleteRecordFile(req, res, next) {
+  try {
+    const f = await MedicalRecordFile.findByPk(Number(req.params.fileId), {
+      include: [{ model: MedicalRecord, as: 'medicalRecord', include: RECORD_INCLUDE }],
+    });
+    if (!f) return res.status(404).json({ success: false, message: 'Dokumen tidak ditemukan.' });
+    if (Number(f.medicalRecord.appointment.doctor.id_user) !== req.user.id_user) {
+      return res.status(403).json({ success: false, message: 'Hanya dokter penulis yang dapat menghapus dokumen.' });
+    }
+
+    await deleteStoredFile(f);
+    await f.destroy();
+    res.json({ success: true, message: 'Dokumen berhasil dihapus.', data: null });
+  } catch (e) {
+    next(e);
+  }
 }
 
 export async function downloadPrescriptionPdf(req, res, next) {
   try {
     const idRecord = Number(req.params.id);
-    const found = await fetchRecordWithFiles(idRecord);
-    if (!found) return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
+    const found = await fetchRecordById(idRecord);
+    if (!found || found.is_archived) {
+      return res.status(404).json({ success: false, message: 'Rekam medis tidak ditemukan.' });
+    }
     const allowed =
-      (req.user.role === 'Pasien' && found.raw.patient_user === req.user.id_user && found.raw.akses_pasien === 1) ||
-      (req.user.role === 'Dokter' && found.raw.doctor_user === req.user.id_user);
+      (req.user.role === 'Pasien' &&
+        Number(found.appointment.patient.id_user) === req.user.id_user &&
+        found.akses_pasien) ||
+      (req.user.role === 'Dokter' && Number(found.appointment.doctor.id_user) === req.user.id_user);
     if (!allowed) {
       return res.status(403).json({ success: false, message: 'Anda tidak berwenang mengunduh resep ini.' });
     }
+
     const pdfBuffer = buildPrescriptionPdf({
-      idRecord: found.raw.id_record,
-      tanggal: String(found.raw.tanggal_pemeriksaan),
-      namaPasien: found.raw.nama_pasien,
-      namaDokter: found.raw.nama_dokter,
-      spesialisasi: found.raw.nama_spesialisasi,
-      diagnosis: found.raw.diagnosis,
-      tindakan: found.raw.tindakan,
-      resep: found.raw.resep,
-      catatan: found.raw.catatan,
+      idRecord: found.id_record,
+      tanggal: new Date(found.tanggal_pemeriksaan).toISOString().slice(0, 16).replace('T', ' '),
+      namaPasien: found.appointment.patient.user.nama,
+      namaDokter: found.appointment.doctor.user.nama,
+      spesialisasi: found.appointment.doctor.specialization.nama,
+      diagnosis: found.diagnosis,
+      tindakan: found.tindakan,
+      resep: found.resep,
+      catatan: found.catatan,
     });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="resep-${idRecord}.pdf"`);
     res.send(pdfBuffer);
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 }

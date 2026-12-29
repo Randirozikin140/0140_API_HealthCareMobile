@@ -1,7 +1,5 @@
 import { Router } from 'express';
 import multer from 'multer';
-import path from 'node:path';
-import fs from 'node:fs';
 import { body, param } from 'express-validator';
 import { authenticate } from '../middleware/auth.js';
 import { allowRoles } from '../middleware/rbac.js';
@@ -9,30 +7,21 @@ import { validate } from '../middleware/validate.js';
 import {
   createMedicalRecord,
   updateMedicalRecord,
+  archiveMedicalRecord,
   listMedicalRecords,
   getMedicalRecordDetail,
   uploadRecordFile,
   downloadRecordFile,
+  deleteRecordFile,
   downloadPrescriptionPdf,
 } from '../controllers/medical.controller.js';
 
 const router = Router();
-const storageDir = process.env.VERCEL
-  ? path.join('/tmp', 'medical-records')
-  : path.resolve('storage/medical-records');
-try {
-  fs.mkdirSync(storageDir, { recursive: true });
-} catch {
-  // Ignore on read-only serverless init; handled on upload.
-}
 
+// memoryStorage() agar kompatibel di Vercel serverless & dapat langsung diteruskan ke Supabase Storage
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: storageDir,
-    filename: (req, file, cb) =>
-      cb(null, `${Date.now()}-${Math.random().toString(16).slice(2)}${path.extname(file.originalname).toLowerCase()}`),
-  }),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024 }, // aman di bawah batas payload 4.5 MB Vercel Functions
   fileFilter: (req, file, cb) =>
     cb(null, ['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype)),
 });
@@ -43,7 +32,12 @@ const acceptSingleFile = (req, res, next) => {
     { name: 'file', maxCount: 1 },
   ]);
   middleware(req, res, (err) => {
-    if (err) return res.status(400).json({ success: false, message: 'Gagal memproses berkas unggahan.' });
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: 'Gagal memproses berkas unggahan (maks. 4 MB; format PDF/JPG/PNG).',
+      });
+    }
     req.file = req.files?.berkas?.[0] || req.files?.file?.[0] || null;
     next();
   });
@@ -56,6 +50,7 @@ router.get('/', allowRoles('Pasien', 'Dokter'), listMedicalRecords);
 router.get('/:id/resep', allowRoles('Pasien', 'Dokter'), [param('id').isInt({ min: 1 })], validate, downloadPrescriptionPdf);
 router.get('/files/:fileId/download', allowRoles('Pasien', 'Dokter'), [param('fileId').isInt({ min: 1 })], validate, downloadRecordFile);
 router.get('/files/:fileId', allowRoles('Pasien', 'Dokter'), [param('fileId').isInt({ min: 1 })], validate, downloadRecordFile);
+router.delete('/files/:fileId', allowRoles('Dokter'), [param('fileId').isInt({ min: 1 })], validate, deleteRecordFile);
 router.get('/:id', allowRoles('Pasien', 'Dokter'), [param('id').isInt({ min: 1 })], validate, getMedicalRecordDetail);
 
 router.post('/', allowRoles('Dokter'), [
@@ -73,14 +68,17 @@ router.post('/', allowRoles('Dokter'), [
   body('aksesPasien').optional().isBoolean(),
 ], validate, createMedicalRecord);
 
-router.patch('/:id', allowRoles('Dokter'), [
+const updateRules = [
   param('id').isInt({ min: 1 }),
   body('diagnosis').optional().trim().isLength({ min: 2, max: 10000 }),
   body('tindakan').optional({ nullable: true }).isString().isLength({ max: 10000 }),
   body('resep').optional({ nullable: true }).isString().isLength({ max: 10000 }),
   body('catatan').optional({ nullable: true }).isString().isLength({ max: 10000 }),
   body('aksesPasien').optional().isBoolean(),
-], validate, updateMedicalRecord);
+];
+router.put('/:id', allowRoles('Dokter'), updateRules, validate, updateMedicalRecord);
+router.patch('/:id', allowRoles('Dokter'), updateRules, validate, updateMedicalRecord);
+router.delete('/:id', allowRoles('Dokter'), [param('id').isInt({ min: 1 })], validate, archiveMedicalRecord);
 
 router.post('/:id/files', allowRoles('Dokter'), [param('id').isInt({ min: 1 })], validate, acceptSingleFile, uploadRecordFile);
 
